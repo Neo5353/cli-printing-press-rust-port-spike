@@ -122,6 +122,8 @@ pub type SecurityRequirement = BTreeMap<String, Vec<String>>;
 pub struct SecurityScheme {
     #[serde(default, rename = "type")]
     pub scheme_type: String,
+    #[serde(default)]
+    pub scheme: String,
     #[serde(default, rename = "in")]
     pub location: String,
     #[serde(default)]
@@ -191,6 +193,7 @@ pub struct OperationRecord {
     pub query_fields: Vec<OperationField>,
     pub body_fields: Vec<OperationField>,
     pub requires_auth: bool,
+    pub auth_requirements: Vec<Vec<String>>,
 }
 
 pub async fn load_spec_from_target(target: &str) -> Result<OpenApiSpec> {
@@ -244,13 +247,74 @@ impl OpenApiSpec {
             .unwrap_or_else(|| "https://example.invalid".to_string())
     }
 
-    pub fn auth_model(&self) -> Option<AuthModel> {
-        let scheme_name = self
-            .security
-            .iter()
-            .find_map(first_requirement_name)
-            .or_else(|| self.components.security_schemes.keys().next().cloned())?;
-        let scheme = self.components.security_schemes.get(&scheme_name)?;
+    pub fn auth_models(&self) -> Vec<AuthModel> {
+        self.referenced_auth_scheme_names()
+            .into_iter()
+            .filter_map(|scheme_name| self.auth_model_for_scheme(&scheme_name))
+            .collect()
+    }
+
+    pub fn operations(&self) -> Vec<OperationRecord> {
+        let mut operations = Vec::new();
+        for (path, item) in &self.paths {
+            push_operation(
+                self,
+                &mut operations,
+                path,
+                &item.parameters,
+                "GET",
+                item.get.as_ref(),
+            );
+            push_operation(
+                self,
+                &mut operations,
+                path,
+                &item.parameters,
+                "POST",
+                item.post.as_ref(),
+            );
+            push_operation(
+                self,
+                &mut operations,
+                path,
+                &item.parameters,
+                "PUT",
+                item.put.as_ref(),
+            );
+            push_operation(
+                self,
+                &mut operations,
+                path,
+                &item.parameters,
+                "PATCH",
+                item.patch.as_ref(),
+            );
+            push_operation(
+                self,
+                &mut operations,
+                path,
+                &item.parameters,
+                "DELETE",
+                item.delete.as_ref(),
+            );
+        }
+        operations
+    }
+
+    fn referenced_auth_scheme_names(&self) -> BTreeSet<String> {
+        let mut scheme_names = BTreeSet::new();
+        for operation in self.operations() {
+            for requirement in operation.auth_requirements {
+                for scheme_name in requirement {
+                    scheme_names.insert(scheme_name);
+                }
+            }
+        }
+        scheme_names
+    }
+
+    fn auth_model_for_scheme(&self, scheme_name: &str) -> Option<AuthModel> {
+        let scheme = self.components.security_schemes.get(scheme_name)?;
         let (kind, token_url) = match scheme.scheme_type.as_str() {
             "oauth2" if scheme.flows.client_credentials.is_some() => (
                 "oauth2-client-credentials".to_string(),
@@ -261,10 +325,13 @@ impl OpenApiSpec {
                     .map(|flow| flow.token_url.clone())
                     .filter(|value| !value.trim().is_empty()),
             ),
+            "http" if scheme.scheme.eq_ignore_ascii_case("bearer") => {
+                ("http-bearer".to_string(), None)
+            }
             other => (other.to_string(), None),
         };
         Some(AuthModel {
-            scheme_name,
+            scheme_name: scheme_name.to_string(),
             kind,
             header_name: if scheme.name.trim().is_empty() {
                 "Authorization".to_string()
@@ -274,18 +341,6 @@ impl OpenApiSpec {
             env_vars: scheme.auth_vars.clone(),
             token_url,
         })
-    }
-
-    pub fn operations(&self) -> Vec<OperationRecord> {
-        let mut operations = Vec::new();
-        for (path, item) in &self.paths {
-            push_operation(self, &mut operations, path, &item.parameters, "GET", item.get.as_ref());
-            push_operation(self, &mut operations, path, &item.parameters, "POST", item.post.as_ref());
-            push_operation(self, &mut operations, path, &item.parameters, "PUT", item.put.as_ref());
-            push_operation(self, &mut operations, path, &item.parameters, "PATCH", item.patch.as_ref());
-            push_operation(self, &mut operations, path, &item.parameters, "DELETE", item.delete.as_ref());
-        }
-        operations
     }
 }
 
@@ -328,6 +383,7 @@ fn push_operation(
         .map(parameter_to_field)
         .collect::<Vec<_>>();
     let body_fields = extract_body_fields(spec, operation);
+    let auth_requirements = operation_auth_requirements(spec, operation);
 
     operations.push(OperationRecord {
         command_name,
@@ -338,11 +394,15 @@ fn push_operation(
         tag,
         has_body: operation.request_body.is_some(),
         path_params: path_fields.iter().map(|field| field.name.clone()).collect(),
-        query_params: query_fields.iter().map(|field| field.name.clone()).collect(),
+        query_params: query_fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect(),
         path_fields,
         query_fields,
         body_fields,
-        requires_auth: operation_requires_auth(spec, operation),
+        requires_auth: !auth_requirements.is_empty(),
+        auth_requirements,
     });
 }
 
@@ -420,25 +480,28 @@ fn schema_kind(schema: &Schema) -> String {
     }
 }
 
-fn operation_requires_auth(spec: &OpenApiSpec, operation: &Operation) -> bool {
-    match operation.security.as_ref() {
-        Some(requirements) => security_requirements_require_auth(requirements),
-        None => security_requirements_require_auth(&spec.security),
-    }
+fn operation_auth_requirements(spec: &OpenApiSpec, operation: &Operation) -> Vec<Vec<String>> {
+    let requirements = match operation.security.as_ref() {
+        Some(requirements) => requirements,
+        None => &spec.security,
+    };
+    normalized_auth_requirements(requirements)
 }
 
-fn security_requirements_require_auth(requirements: &[SecurityRequirement]) -> bool {
-    if requirements.is_empty() {
-        return false;
+fn normalized_auth_requirements(requirements: &[SecurityRequirement]) -> Vec<Vec<String>> {
+    if requirements.is_empty()
+        || requirements
+            .iter()
+            .any(|requirement| requirement.is_empty())
+    {
+        return Vec::new();
     }
-    if requirements.iter().any(|requirement| requirement.is_empty()) {
-        return false;
-    }
-    requirements.iter().any(|requirement| !requirement.is_empty())
-}
 
-fn first_requirement_name(requirement: &SecurityRequirement) -> Option<String> {
-    requirement.keys().next().cloned()
+    requirements
+        .iter()
+        .map(|requirement| requirement.keys().cloned().collect::<Vec<_>>())
+        .filter(|requirement| !requirement.is_empty())
+        .collect()
 }
 
 fn fallback_operation_id(method: &str, path: &str) -> String {

@@ -119,6 +119,75 @@ paths:
     assert!(main_rs.contains("#[arg(long = \"include-inactive\""));
     assert!(main_rs.contains("#[arg(long = \"store-code\""));
     assert!(main_rs.contains("#[arg(long = \"is-active\""));
-    assert!(main_rs.contains("resolve_auth_header()?"));
+    assert!(main_rs.contains("resolve_auth_for_requirements(&[&[AuthSchemeArg::ApiKeyAuth]])?"));
     assert!(main_rs.contains("config_file_path()"));
+}
+
+#[tokio::test]
+async fn generate_uses_per_operation_auth_schemes() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = WorkspacePaths {
+        repo_root,
+        library_root: temp.keep(),
+    };
+
+    let spec_text = r#"
+openapi: "3.0.3"
+info:
+  title: Mixed Auth API
+  version: "1.0.0"
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /api-key:
+    get:
+      operationId: apiKeyInfo
+      security:
+        - ApiKeyAuth: []
+  /bearer:
+    get:
+      operationId: bearerInfo
+      security:
+        - BearerAuth: []
+"#;
+    let spec = parse_spec(spec_text).unwrap();
+    let resolved = ResolvedTarget {
+        input: "mixed-auth-api".to_string(),
+        kind: ResolvedTargetKind::LocalFile,
+        name: "mixed-auth-api".to_string(),
+        slug: "mixed-auth-api".to_string(),
+        display_name: "Mixed Auth API".to_string(),
+        description: Some("Test fixture".to_string()),
+        spec_source: Some("inline".to_string()),
+        homepage: None,
+    };
+
+    let out_dir = workspace.library_root.join("mixed-auth-output");
+    let result = generate_project(&workspace, &resolved, &spec, Some(out_dir), true)
+        .await
+        .unwrap();
+
+    let manifest = std::fs::read_to_string(&result.manifest_path).unwrap();
+    assert!(manifest.contains("\"scheme_name\": \"ApiKeyAuth\""));
+    assert!(manifest.contains("\"scheme_name\": \"BearerAuth\""));
+    assert!(manifest.contains("\"auth_requirements\": [[\"ApiKeyAuth\"]]"));
+    assert!(manifest.contains("\"auth_requirements\": [[\"BearerAuth\"]]"));
+
+    let main_rs = std::fs::read_to_string(result.crate_dir.join("src/main.rs")).unwrap();
+    assert!(main_rs.contains("enum AuthSchemeArg"));
+    assert!(main_rs.contains("AuthSchemeArg::ApiKeyAuth"));
+    assert!(main_rs.contains("AuthSchemeArg::BearerAuth"));
+    assert!(main_rs.contains("resolve_auth_for_requirements(&[&[AuthSchemeArg::ApiKeyAuth]])?"));
+    assert!(main_rs.contains("resolve_auth_for_requirements(&[&[AuthSchemeArg::BearerAuth]])?"));
 }

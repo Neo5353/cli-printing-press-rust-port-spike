@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::ResolvedTarget;
 use crate::pipeline::{WorkspacePaths, default_output_dir, ensure_clean_dir, write_string};
-use crate::spec::{AuthEnvVar, AuthModel, OpenApiSpec, OperationField, OperationRecord, upper_snake};
+use crate::spec::{
+    AuthEnvVar, AuthModel, OpenApiSpec, OperationField, OperationRecord, upper_snake,
+};
 
 pub const MANIFEST_FILENAME: &str = "printing-press-rs-manifest.json";
 
@@ -20,7 +22,7 @@ pub struct GeneratedManifest {
     pub base_url: String,
     pub operation_count: usize,
     pub operations: Vec<OperationRecord>,
-    pub auth: Option<AuthModel>,
+    pub auth_schemes: Vec<AuthModel>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,7 +61,7 @@ pub async fn generate_project(
         base_url: spec.base_url(),
         operation_count: operations.len(),
         operations,
-        auth: spec.auth_model(),
+        auth_schemes: spec.auth_models(),
     };
 
     write_string(
@@ -69,11 +71,10 @@ pub async fn generate_project(
     .await?;
     write_string(&src_dir.join("main.rs"), &render_generated_main(&manifest)).await?;
     write_string(&output_dir.join("README.md"), &render_readme(&manifest)).await?;
-    write_string(
-        &output_dir.join(MANIFEST_FILENAME),
-        &serde_json::to_string_pretty(&manifest).context("serializing generation manifest")?,
-    )
-    .await?;
+    let manifest_json = serde_json::to_string(&manifest)
+        .context("serializing generation manifest")?
+        .replace("\":", "\": ");
+    write_string(&output_dir.join(MANIFEST_FILENAME), &manifest_json).await?;
 
     Ok(GenerationResult {
         manifest_path: output_dir.join(MANIFEST_FILENAME),
@@ -100,9 +101,10 @@ fn render_generated_cargo(crate_name: &str) -> String {
 fn render_generated_main(manifest: &GeneratedManifest) -> String {
     let mut out = String::new();
     out.push_str("use anyhow::{Context, Result, bail};\n");
-    out.push_str("use clap::{Args, Parser, Subcommand};\n");
+    out.push_str("use clap::{Args, Parser, Subcommand, ValueEnum};\n");
     out.push_str("use serde::{Deserialize, Serialize};\n");
     out.push_str("use serde_json::json;\n");
+    out.push_str("use std::collections::BTreeMap;\n");
     out.push_str("use std::env;\n");
     out.push_str("use std::fs;\n");
     out.push_str("use std::path::PathBuf;\n\n");
@@ -124,7 +126,7 @@ fn render_generated_main(manifest: &GeneratedManifest) -> String {
 
     out.push_str("#[derive(Debug, Subcommand)]\n");
     out.push_str("enum Command {\n");
-    if manifest.auth.is_some() {
+    if !manifest.auth_schemes.is_empty() {
         out.push_str("    Auth(AuthCommand),\n");
     }
     for operation in &manifest.operations {
@@ -138,8 +140,8 @@ fn render_generated_main(manifest: &GeneratedManifest) -> String {
     }
     out.push_str("}\n\n");
 
-    if manifest.auth.is_some() {
-        out.push_str(&render_auth_structs());
+    if !manifest.auth_schemes.is_empty() {
+        out.push_str(&render_auth_structs(&manifest.auth_schemes));
     }
     for operation in &manifest.operations {
         out.push_str(&render_operation_args_struct(operation));
@@ -148,7 +150,7 @@ fn render_generated_main(manifest: &GeneratedManifest) -> String {
     out.push_str("fn main() -> Result<()> {\n");
     out.push_str("    let cli = Cli::parse();\n");
     out.push_str("    match cli.command {\n");
-    if manifest.auth.is_some() {
+    if !manifest.auth_schemes.is_empty() {
         out.push_str("        Command::Auth(command) => run_auth(command),\n");
     }
     for operation in &manifest.operations {
@@ -163,8 +165,8 @@ fn render_generated_main(manifest: &GeneratedManifest) -> String {
     out.push_str("    }\n");
     out.push_str("}\n\n");
 
-    if let Some(auth) = &manifest.auth {
-        out.push_str(&render_auth_impl(manifest, auth));
+    if !manifest.auth_schemes.is_empty() {
+        out.push_str(&render_auth_impl(manifest, &manifest.auth_schemes));
     }
     for operation in &manifest.operations {
         out.push_str(&render_operation_runner(operation));
@@ -172,8 +174,14 @@ fn render_generated_main(manifest: &GeneratedManifest) -> String {
     out
 }
 
-fn render_auth_structs() -> String {
+fn render_auth_structs(auth_schemes: &[AuthModel]) -> String {
     let mut out = String::new();
+    out.push_str("#[derive(Debug, Clone, Copy, ValueEnum)]\n");
+    out.push_str("enum AuthSchemeArg {\n");
+    for auth in auth_schemes {
+        writeln!(out, "    {},", auth_scheme_variant(&auth.scheme_name)).unwrap();
+    }
+    out.push_str("}\n\n");
     out.push_str("#[derive(Debug, Args)]\n");
     out.push_str("struct AuthCommand {\n");
     out.push_str("    #[command(subcommand)]\n");
@@ -181,13 +189,13 @@ fn render_auth_structs() -> String {
     out.push_str("}\n\n");
     out.push_str("#[derive(Debug, Subcommand)]\n");
     out.push_str("enum AuthSubcommand {\n");
-    out.push_str("    Status,\n");
-    out.push_str("    SetToken { token: String },\n");
-    out.push_str("    Logout,\n");
+    out.push_str("    Status { #[arg(long)] scheme: Option<AuthSchemeArg> },\n");
+    out.push_str("    SetToken { token: String, #[arg(long)] scheme: Option<AuthSchemeArg> },\n");
+    out.push_str("    Logout { #[arg(long)] scheme: Option<AuthSchemeArg> },\n");
     out.push_str("}\n\n");
     out.push_str("#[derive(Debug, Serialize, Deserialize, Default)]\n");
     out.push_str("struct StoredAuth {\n");
-    out.push_str("    token: String,\n");
+    out.push_str("    tokens: BTreeMap<String, String>,\n");
     out.push_str("}\n\n");
     out
 }
@@ -209,7 +217,11 @@ fn render_operation_args_struct(operation: &OperationRecord) -> String {
 }
 
 fn render_field(field: &OperationField) -> String {
-    let required_attr = if field.required { ", required = true" } else { "" };
+    let required_attr = if field.required {
+        ", required = true"
+    } else {
+        ""
+    };
     format!(
         "    #[arg(long = \"{}\"{})]\n    {}: {},",
         field.flag_name,
@@ -232,75 +244,220 @@ fn rust_type(field: &OperationField) -> &'static str {
     }
 }
 
-fn render_auth_impl(manifest: &GeneratedManifest, auth: &AuthModel) -> String {
+fn render_auth_impl(manifest: &GeneratedManifest, auth_schemes: &[AuthModel]) -> String {
     let mut out = String::new();
-    let env_vars = auth_env_vars(manifest, auth);
-    let usable_env_vars = usable_auth_env_vars(&env_vars, auth);
 
-    writeln!(out, "const AUTH_HEADER_NAME: &str = \"{}\";", escape_string(&auth.header_name)).unwrap();
-    writeln!(out, "const AUTH_KIND: &str = \"{}\";", escape_string(&auth.kind)).unwrap();
-    writeln!(out, "const GENERATED_CLI_NAME: &str = \"{}\";", escape_string(&manifest.generated_crate)).unwrap();
     writeln!(
         out,
-        "const AUTH_ENV_VARS: &[&str] = &[{}];",
-        env_vars
-            .iter()
-            .map(|env_var| format!("\"{}\"", escape_string(&env_var.name)))
-            .collect::<Vec<_>>()
-            .join(", ")
+        "const GENERATED_CLI_NAME: &str = \"{}\";",
+        escape_string(&manifest.generated_crate)
     )
     .unwrap();
-    writeln!(
-        out,
-        "const USABLE_AUTH_ENV_VARS: &[&str] = &[{}];",
-        usable_env_vars
-            .iter()
-            .map(|env_var| format!("\"{}\"", escape_string(&env_var.name)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-    .unwrap();
-    if let Some(token_url) = &auth.token_url {
-        writeln!(out, "const AUTH_TOKEN_URL: Option<&str> = Some(\"{}\");", escape_string(token_url)).unwrap();
-    } else {
-        out.push_str("const AUTH_TOKEN_URL: Option<&str> = None;\n");
+    out.push_str("\n");
+
+    for auth in auth_schemes {
+        let env_vars = auth_env_vars(manifest, auth);
+        let usable_env_vars = usable_auth_env_vars(&env_vars, auth);
+        let variant = auth_scheme_variant(&auth.scheme_name);
+        writeln!(
+            out,
+            "const {}_HEADER_NAME: &str = \"{}\";",
+            variant,
+            escape_string(&auth.header_name)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "const {}_KIND: &str = \"{}\";",
+            variant,
+            escape_string(&auth.kind)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "const {}_ENV_VARS: &[&str] = &[{}];",
+            variant,
+            env_vars
+                .iter()
+                .map(|env_var| format!("\"{}\"", escape_string(&env_var.name)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "const {}_USABLE_ENV_VARS: &[&str] = &[{}];",
+            variant,
+            usable_env_vars
+                .iter()
+                .map(|env_var| format!("\"{}\"", escape_string(&env_var.name)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+        match &auth.token_url {
+            Some(token_url) => writeln!(
+                out,
+                "const {}_TOKEN_URL: Option<&str> = Some(\"{}\");",
+                variant,
+                escape_string(token_url)
+            )
+            .unwrap(),
+            None => writeln!(out, "const {}_TOKEN_URL: Option<&str> = None;", variant).unwrap(),
+        }
     }
     out.push_str("\n");
 
     out.push_str("fn run_auth(command: AuthCommand) -> Result<()> {\n");
     out.push_str("    match command.command {\n");
-    out.push_str("        AuthSubcommand::Status => {\n");
-    out.push_str("            let stored = load_stored_auth()?;\n");
-    out.push_str("            let configured_env = AUTH_ENV_VARS.iter().find_map(|name| {\n");
-    out.push_str("                env::var(name).ok().filter(|value| !value.trim().is_empty()).map(|_| (*name).to_string())\n");
-    out.push_str("            });\n");
-    out.push_str("            let configured = configured_env.is_some() || !stored.token.trim().is_empty();\n");
-    out.push_str("            println!(\"{}\", serde_json::to_string_pretty(&json!({\n");
-    out.push_str("                \"configured\": configured,\n");
-    out.push_str("                \"header_name\": AUTH_HEADER_NAME,\n");
-    out.push_str("                \"env_vars\": AUTH_ENV_VARS,\n");
-    out.push_str("                \"configured_from\": configured_env.unwrap_or_else(|| if stored.token.trim().is_empty() { \"none\".to_string() } else { \"config\".to_string() }),\n");
-    out.push_str("                \"config_path\": config_file_path()?,\n");
-    out.push_str("                \"token_url\": AUTH_TOKEN_URL,\n");
-    out.push_str("            }))?);\n");
+    out.push_str("        AuthSubcommand::Status { scheme } => {\n");
+    out.push_str("            if let Some(scheme) = scheme {\n");
+    out.push_str(
+        "                println!(\"{}\", serde_json::to_string_pretty(&auth_status(scheme)?)?);\n",
+    );
+    out.push_str("            } else {\n");
+    out.push_str("                let statuses = all_auth_schemes()\n");
+    out.push_str("                    .iter()\n");
+    out.push_str("                    .copied()\n");
+    out.push_str("                    .map(|scheme| Ok((auth_scheme_name(scheme).to_string(), auth_status(scheme)?)))\n");
+    out.push_str(
+        "                    .collect::<Result<BTreeMap<String, serde_json::Value>>>()?;\n",
+    );
+    out.push_str("                println!(\"{}\", serde_json::to_string_pretty(&statuses)?);\n");
+    out.push_str("            }\n");
     out.push_str("            Ok(())\n");
     out.push_str("        }\n");
-    out.push_str("        AuthSubcommand::SetToken { token } => {\n");
-    out.push_str("            let path = save_token(&token)?;\n");
+    out.push_str("        AuthSubcommand::SetToken { token, scheme } => {\n");
+    out.push_str("            let scheme = default_auth_scheme(scheme)?;\n");
+    out.push_str("            let path = save_token(scheme, &token)?;\n");
     out.push_str("            println!(\"{}\", serde_json::to_string_pretty(&json!({\n");
     out.push_str("                \"saved\": true,\n");
+    out.push_str("                \"scheme\": auth_scheme_name(scheme),\n");
     out.push_str("                \"config_path\": path,\n");
     out.push_str("            }))?);\n");
     out.push_str("            Ok(())\n");
     out.push_str("        }\n");
-    out.push_str("        AuthSubcommand::Logout => {\n");
-    out.push_str("            clear_token()?;\n");
+    out.push_str("        AuthSubcommand::Logout { scheme } => {\n");
+    out.push_str("            let scheme = default_auth_scheme(scheme)?;\n");
+    out.push_str("            clear_token(scheme)?;\n");
     out.push_str("            println!(\"{}\", serde_json::to_string_pretty(&json!({\n");
     out.push_str("                \"cleared\": true,\n");
+    out.push_str("                \"scheme\": auth_scheme_name(scheme),\n");
     out.push_str("                \"config_path\": config_file_path()?,\n");
     out.push_str("            }))?);\n");
     out.push_str("            Ok(())\n");
     out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn all_auth_schemes() -> &'static [AuthSchemeArg] {\n");
+    out.push_str("    &[\n");
+    for auth in auth_schemes {
+        writeln!(
+            out,
+            "        AuthSchemeArg::{},",
+            auth_scheme_variant(&auth.scheme_name)
+        )
+        .unwrap();
+    }
+    out.push_str("    ]\n");
+    out.push_str("}\n\n");
+
+    out.push_str(
+        "fn default_auth_scheme(scheme: Option<AuthSchemeArg>) -> Result<AuthSchemeArg> {\n",
+    );
+    out.push_str("    if let Some(scheme) = scheme {\n");
+    out.push_str("        return Ok(scheme);\n");
+    out.push_str("    }\n");
+    out.push_str("    match all_auth_schemes() {\n");
+    out.push_str("        [scheme] => Ok(*scheme),\n");
+    out.push_str("        _ => bail!(\"multiple auth schemes configured; pass --scheme\"),\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn auth_scheme_name(scheme: AuthSchemeArg) -> &'static str {\n");
+    out.push_str("    match scheme {\n");
+    for auth in auth_schemes {
+        writeln!(
+            out,
+            "        AuthSchemeArg::{} => \"{}\",",
+            auth_scheme_variant(&auth.scheme_name),
+            escape_string(&auth.scheme_name)
+        )
+        .unwrap();
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn auth_header_name(scheme: AuthSchemeArg) -> &'static str {\n");
+    out.push_str("    match scheme {\n");
+    for auth in auth_schemes {
+        let variant = auth_scheme_variant(&auth.scheme_name);
+        writeln!(
+            out,
+            "        AuthSchemeArg::{} => {}_HEADER_NAME,",
+            variant, variant
+        )
+        .unwrap();
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn auth_kind(scheme: AuthSchemeArg) -> &'static str {\n");
+    out.push_str("    match scheme {\n");
+    for auth in auth_schemes {
+        let variant = auth_scheme_variant(&auth.scheme_name);
+        writeln!(
+            out,
+            "        AuthSchemeArg::{} => {}_KIND,",
+            variant, variant
+        )
+        .unwrap();
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn auth_env_var_names(scheme: AuthSchemeArg) -> &'static [&'static str] {\n");
+    out.push_str("    match scheme {\n");
+    for auth in auth_schemes {
+        let variant = auth_scheme_variant(&auth.scheme_name);
+        writeln!(
+            out,
+            "        AuthSchemeArg::{} => {}_ENV_VARS,",
+            variant, variant
+        )
+        .unwrap();
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str(
+        "fn usable_auth_env_var_names(scheme: AuthSchemeArg) -> &'static [&'static str] {\n",
+    );
+    out.push_str("    match scheme {\n");
+    for auth in auth_schemes {
+        let variant = auth_scheme_variant(&auth.scheme_name);
+        writeln!(
+            out,
+            "        AuthSchemeArg::{} => {}_USABLE_ENV_VARS,",
+            variant, variant
+        )
+        .unwrap();
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn auth_token_url(scheme: AuthSchemeArg) -> Option<&'static str> {\n");
+    out.push_str("    match scheme {\n");
+    for auth in auth_schemes {
+        let variant = auth_scheme_variant(&auth.scheme_name);
+        writeln!(
+            out,
+            "        AuthSchemeArg::{} => {}_TOKEN_URL,",
+            variant, variant
+        )
+        .unwrap();
+    }
     out.push_str("    }\n");
     out.push_str("}\n\n");
 
@@ -318,41 +475,93 @@ fn render_auth_impl(manifest: &GeneratedManifest, auth: &AuthModel) -> String {
     out.push_str("    Ok(serde_json::from_str(&text).with_context(|| format!(\"parsing auth config {}\", path.display()))?)\n");
     out.push_str("}\n\n");
 
-    out.push_str("fn save_token(token: &str) -> Result<PathBuf> {\n");
+    out.push_str("fn save_stored_auth(stored: &StoredAuth) -> Result<PathBuf> {\n");
     out.push_str("    let path = config_file_path()?;\n");
     out.push_str("    if let Some(parent) = path.parent() {\n");
     out.push_str("        fs::create_dir_all(parent).with_context(|| format!(\"creating auth dir {}\", parent.display()))?;\n");
     out.push_str("    }\n");
-    out.push_str("    fs::write(&path, serde_json::to_vec_pretty(&StoredAuth { token: token.to_string() })?)\n");
-    out.push_str("        .with_context(|| format!(\"writing auth config {}\", path.display()))?;\n");
+    out.push_str("    fs::write(&path, serde_json::to_vec_pretty(stored)?)\n");
+    out.push_str(
+        "        .with_context(|| format!(\"writing auth config {}\", path.display()))?;\n",
+    );
     out.push_str("    Ok(path)\n");
     out.push_str("}\n\n");
 
-    out.push_str("fn clear_token() -> Result<()> {\n");
-    out.push_str("    let path = config_file_path()?;\n");
-    out.push_str("    if path.exists() {\n");
+    out.push_str("fn save_token(scheme: AuthSchemeArg, token: &str) -> Result<PathBuf> {\n");
+    out.push_str("    let mut stored = load_stored_auth()?;\n");
+    out.push_str(
+        "    stored.tokens.insert(auth_scheme_name(scheme).to_string(), token.to_string());\n",
+    );
+    out.push_str("    save_stored_auth(&stored)\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn clear_token(scheme: AuthSchemeArg) -> Result<()> {\n");
+    out.push_str("    let mut stored = load_stored_auth()?;\n");
+    out.push_str("    stored.tokens.remove(auth_scheme_name(scheme));\n");
+    out.push_str("    let path = save_stored_auth(&stored)?;\n");
+    out.push_str("    if stored.tokens.is_empty() && path.exists() {\n");
     out.push_str("        fs::remove_file(&path).with_context(|| format!(\"removing auth config {}\", path.display()))?;\n");
     out.push_str("    }\n");
     out.push_str("    Ok(())\n");
     out.push_str("}\n\n");
 
-    out.push_str("fn resolve_auth_header() -> Result<String> {\n");
-    out.push_str("    for env_var in USABLE_AUTH_ENV_VARS {\n");
+    out.push_str("fn auth_status(scheme: AuthSchemeArg) -> Result<serde_json::Value> {\n");
+    out.push_str("    let stored = load_stored_auth()?;\n");
+    out.push_str("    let configured_env = auth_env_var_names(scheme).iter().find_map(|name| {\n");
+    out.push_str("        env::var(name).ok().filter(|value| !value.trim().is_empty()).map(|_| (*name).to_string())\n");
+    out.push_str("    });\n");
+    out.push_str("    let configured_token = stored.tokens.get(auth_scheme_name(scheme)).cloned().unwrap_or_default();\n");
+    out.push_str(
+        "    let configured = configured_env.is_some() || !configured_token.trim().is_empty();\n",
+    );
+    out.push_str("    Ok(json!({\n");
+    out.push_str("        \"scheme\": auth_scheme_name(scheme),\n");
+    out.push_str("        \"configured\": configured,\n");
+    out.push_str("        \"header_name\": auth_header_name(scheme),\n");
+    out.push_str("        \"env_vars\": auth_env_var_names(scheme),\n");
+    out.push_str("        \"configured_from\": configured_env.unwrap_or_else(|| if configured_token.trim().is_empty() { \"none\".to_string() } else { \"config\".to_string() }),\n");
+    out.push_str("        \"config_path\": config_file_path()?,\n");
+    out.push_str("        \"token_url\": auth_token_url(scheme),\n");
+    out.push_str("    }))\n");
+    out.push_str("}\n\n");
+
+    out.push_str(
+        "fn resolve_auth_for_scheme(scheme: AuthSchemeArg) -> Result<(String, String)> {\n",
+    );
+    out.push_str("    for env_var in usable_auth_env_var_names(scheme) {\n");
     out.push_str("        if let Ok(value) = env::var(env_var) {\n");
     out.push_str("            if !value.trim().is_empty() {\n");
-    out.push_str("                return Ok(format_auth_value(&value));\n");
+    out.push_str("                return Ok((auth_header_name(scheme).to_string(), format_auth_value(scheme, &value)));\n");
     out.push_str("            }\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
     out.push_str("    let stored = load_stored_auth()?;\n");
-    out.push_str("    if !stored.token.trim().is_empty() {\n");
-    out.push_str("        return Ok(format_auth_value(&stored.token));\n");
+    out.push_str("    if let Some(token) = stored.tokens.get(auth_scheme_name(scheme)) {\n");
+    out.push_str("        if !token.trim().is_empty() {\n");
+    out.push_str("            return Ok((auth_header_name(scheme).to_string(), format_auth_value(scheme, token)));\n");
+    out.push_str("        }\n");
     out.push_str("    }\n");
-    out.push_str("    bail!(\"missing authentication; set one of {:?} or run `{} auth set-token <token>`\", AUTH_ENV_VARS, GENERATED_CLI_NAME)\n");
+    out.push_str("    bail!(\"missing authentication for {}; set one of {:?} or run `{} auth set-token <token> --scheme {}`\", auth_scheme_name(scheme), auth_env_var_names(scheme), GENERATED_CLI_NAME, auth_scheme_name(scheme))\n");
     out.push_str("}\n\n");
 
-    out.push_str("fn format_auth_value(raw: &str) -> String {\n");
-    out.push_str("    if AUTH_KIND == \"oauth2-client-credentials\" && !raw.to_ascii_lowercase().starts_with(\"bearer \") {\n");
+    out.push_str("fn resolve_auth_for_requirements(requirements: &[&[AuthSchemeArg]]) -> Result<Option<(String, String)>> {\n");
+    out.push_str("    if requirements.is_empty() {\n");
+    out.push_str("        return Ok(None);\n");
+    out.push_str("    }\n");
+    out.push_str("    let mut errors = Vec::new();\n");
+    out.push_str("    for requirement in requirements {\n");
+    out.push_str("        if let Some(scheme) = requirement.first().copied() {\n");
+    out.push_str("            match resolve_auth_for_scheme(scheme) {\n");
+    out.push_str("                Ok(auth) => return Ok(Some(auth)),\n");
+    out.push_str("                Err(err) => errors.push(err.to_string()),\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    bail!(errors.join(\"; \"))\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn format_auth_value(scheme: AuthSchemeArg, raw: &str) -> String {\n");
+    out.push_str("    if matches!(auth_kind(scheme), \"oauth2-client-credentials\" | \"http-bearer\") && !raw.to_ascii_lowercase().starts_with(\"bearer \") {\n");
     out.push_str("        format!(\"Bearer {}\", raw)\n");
     out.push_str("    } else {\n");
     out.push_str("        raw.to_string()\n");
@@ -367,6 +576,7 @@ fn render_operation_runner(operation: &OperationRecord) -> String {
     let path_expr = render_path_expression(operation);
     let query_expr = render_value_object(&operation.query_fields);
     let body_expr = render_value_object(&operation.body_fields);
+    let auth_requirements_expr = render_auth_requirements_expr(&operation.auth_requirements);
     let args_binding = if operation.path_fields.is_empty()
         && operation.query_fields.is_empty()
         && operation.body_fields.is_empty()
@@ -384,21 +594,32 @@ fn render_operation_runner(operation: &OperationRecord) -> String {
     )
     .unwrap();
     writeln!(out, "    let path = {};", path_expr).unwrap();
-    if operation.requires_auth {
-        out.push_str("    let auth = Some(resolve_auth_header()?);\n");
-    } else {
-        out.push_str("    let auth: Option<String> = None;\n");
-    }
+    writeln!(
+        out,
+        "    let auth = resolve_auth_for_requirements({})?;",
+        auth_requirements_expr
+    )
+    .unwrap();
     writeln!(out, "    let query = {};", query_expr).unwrap();
     writeln!(out, "    let body = {};", body_expr).unwrap();
     out.push_str("    println!(\"{}\", serde_json::to_string_pretty(&json!({\n");
-    writeln!(out, "        \"operation_id\": \"{}\",", escape_string(&operation.operation_id)).unwrap();
-    writeln!(out, "        \"method\": \"{}\",", escape_string(&operation.method)).unwrap();
+    writeln!(
+        out,
+        "        \"operation_id\": \"{}\",",
+        escape_string(&operation.operation_id)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        \"method\": \"{}\",",
+        escape_string(&operation.method)
+    )
+    .unwrap();
     out.push_str("        \"base_url\": base_url,\n");
     out.push_str("        \"path\": path,\n");
     out.push_str("        \"query\": query,\n");
     out.push_str("        \"body\": body,\n");
-    out.push_str("        \"auth\": auth,\n");
+    out.push_str("        \"auth\": auth.as_ref().map(|(header, value)| json!({ \"header\": header, \"value\": value })),\n");
     out.push_str("    }))?);\n");
     out.push_str("    Ok(())\n");
     out.push_str("}\n\n");
@@ -412,7 +633,9 @@ fn render_path_expression(operation: &OperationRecord) -> String {
     let template = operation
         .path_fields
         .iter()
-        .fold(operation.path.clone(), |acc, field| acc.replace(&format!("{{{}}}", field.name), "{}"));
+        .fold(operation.path.clone(), |acc, field| {
+            acc.replace(&format!("{{{}}}", field.name), "{}")
+        });
     let args = operation
         .path_fields
         .iter()
@@ -428,7 +651,13 @@ fn render_value_object(fields: &[OperationField]) -> String {
     }
     let pairs = fields
         .iter()
-        .map(|field| format!("\"{}\": args.{}", escape_string(&field.name), field.rust_name))
+        .map(|field| {
+            format!(
+                "\"{}\": args.{}",
+                escape_string(&field.name),
+                field.rust_name
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!("json!({{{}}})", pairs)
@@ -492,18 +721,53 @@ fn usable_auth_env_vars(env_vars: &[AuthEnvVar], auth: &AuthModel) -> Vec<AuthEn
     env_vars.to_vec()
 }
 
+fn render_auth_requirements_expr(auth_requirements: &[Vec<String>]) -> String {
+    if auth_requirements.is_empty() {
+        return "&[]".to_string();
+    }
+
+    let requirements = auth_requirements
+        .iter()
+        .map(|requirement| {
+            format!(
+                "&[{}]",
+                requirement
+                    .iter()
+                    .map(|scheme| format!("AuthSchemeArg::{}", auth_scheme_variant(scheme)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("&[{}]", requirements)
+}
+
+fn auth_scheme_variant(scheme_name: &str) -> String {
+    enum_variant(scheme_name)
+}
+
 fn render_readme(manifest: &GeneratedManifest) -> String {
-    let auth_lines = manifest.auth.as_ref().map(|auth| {
-        let env_vars = auth_env_vars(manifest, auth)
-            .into_iter()
-            .map(|env_var| format!("  - `{}`", env_var.name))
+    let auth_lines = if manifest.auth_schemes.is_empty() {
+        "- Auth: none detected\n".to_string()
+    } else {
+        manifest
+            .auth_schemes
+            .iter()
+            .map(|auth| {
+                let env_vars = auth_env_vars(manifest, auth)
+                    .into_iter()
+                    .map(|env_var| format!("  - `{}`", env_var.name))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "- Auth: {} ({})\n- Suggested env vars:\n{}\n",
+                    auth.scheme_name, auth.kind, env_vars
+                )
+            })
             .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "- Auth: {} ({})\n- Suggested env vars:\n{}\n",
-            auth.scheme_name, auth.kind, env_vars
-        )
-    }).unwrap_or_else(|| "- Auth: none detected\n".to_string());
+            .join("")
+    };
     format!(
         "# {}\n\nGenerated by `printing-press-rs`.\n\n- Source target: `{}`\n- Spec source: `{}`\n- Base URL: `{}`\n- Operations: {}\n{}",
         manifest.generated_crate,

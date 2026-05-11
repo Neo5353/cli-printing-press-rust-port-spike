@@ -91,10 +91,76 @@ paths:
         .find(|field| field.name == "store_code")
         .expect("store_code body field present");
     assert!(store_code.required);
-    assert!(create_store
-        .body_fields
+    assert!(
+        create_store
+            .body_fields
+            .iter()
+            .any(|field| field.name == "is_active")
+    );
+}
+
+#[test]
+fn captures_per_operation_auth_requirements() {
+    let spec_text = r#"
+openapi: "3.0.3"
+info:
+  title: Mixed Auth API
+  version: "1.0.0"
+security:
+  - ApiKeyAuth: []
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /public:
+    get:
+      operationId: publicInfo
+      security: []
+  /api-key:
+    get:
+      operationId: apiKeyInfo
+  /bearer:
+    get:
+      operationId: bearerInfo
+      security:
+        - BearerAuth: []
+"#;
+
+    let spec = parse_spec(spec_text).expect("spec should parse");
+    let operations = spec.operations();
+
+    let public = operations
         .iter()
-        .any(|field| field.name == "is_active"));
+        .find(|op| op.operation_id == "publicInfo")
+        .expect("publicInfo operation present");
+    assert!(!public.requires_auth);
+    assert!(public.auth_requirements.is_empty());
+
+    let api_key = operations
+        .iter()
+        .find(|op| op.operation_id == "apiKeyInfo")
+        .expect("apiKeyInfo operation present");
+    assert!(api_key.requires_auth);
+    assert_eq!(
+        api_key.auth_requirements,
+        vec![vec!["ApiKeyAuth".to_string()]]
+    );
+
+    let bearer = operations
+        .iter()
+        .find(|op| op.operation_id == "bearerInfo")
+        .expect("bearerInfo operation present");
+    assert!(bearer.requires_auth);
+    assert_eq!(
+        bearer.auth_requirements,
+        vec![vec!["BearerAuth".to_string()]]
+    );
 }
 
 #[test]
